@@ -2,11 +2,11 @@
 """Raw ARM64 + 128-bit NEON FP64 Mach-O executable generator for Synthetic DiD & Placebo Inference.
 
 Emits dist/synthdid_arm64 directly from 32-bit AArch64 machine-code words:
-  - Zero clang, zero as, zero ld, zero libc, zero libm (direct XNU svc #0x80)
-  - Dual-column 4-accumulator 128-bit NEON FP64 Frank-Wolfe simplex solver
+  - Zero clang, zero as, zero ld, zero libc/libm function calls (direct XNU svc #0x80)
+  - Quad-column 8-accumulator 128-bit NEON FP64 Frank-Wolfe simplex solver
   - Exact Arkhangelsky et al. (2021, AER) SDID + Abadie SC + Classic DiD
   - Exact leave-one-control-in-space placebos + seeded SplitMix64 Algorithm 4 Placebo SE
-  - Hardware CNTVCT_EL0 nanosecond compute-only cycle timing
+  - Hardware CNTVCT_EL0 compute-only cycle timing (~41.7 ns tick resolution at 24 MHz)
 """
 
 from __future__ import annotations
@@ -31,6 +31,9 @@ OUT_BIN = ROOT / "dist" / "synthdid_arm64"
 
 MAGIC_IN = 0x5344494453494C31  # "SDIDSIL1"
 MAGIC_OUT = 0x53444F5554303031  # "SDOUT001"
+MAX_PANEL_DIM = 100_000
+MAX_PANEL_CELLS = 100_000_000
+MAX_B_PLACEBO = 10_000_000
 
 # Context struct offsets from x19 (all 8-byte aligned)
 CTX_Y_PTR = 0
@@ -88,20 +91,32 @@ def _restore_regs(asm: Arm64Asm, pairs: list[tuple[int, int]]) -> None:
 
 
 def emit_parse_u64(asm: Arm64Asm) -> None:
-    """Parse ASCII decimal string in x0 -> uint64 in x0. Clobbers x1-x3."""
+    """Strictly parse ASCII decimal uint64 in x0 (<= MAX_B_PLACEBO) -> x0.
+
+    Exits with code 2 on empty string, non-digit character, or value > MAX_B_PLACEBO.
+    Clobbers x1-x4.
+    """
     asm.label("_parse_u64")
     asm.mov(1, 0)  # ptr
     asm.movz(0, 0)  # acc = 0
     asm.movz(3, 10)
+    asm.mov_imm64(4, MAX_B_PLACEBO)
+    # Must have at least one digit
+    asm.ldrb(2, 1, 0)
+    asm.cbz(2, "_parse_u64_err")
     asm.label("_parse_u64_loop")
     asm.ldrb(2, 1, 0)
     asm.cbz(2, "_parse_u64_done")
     asm.sub_imm(2, 2, 48)
     asm.cmp_imm(2, 9)
-    asm.b_cond("hi", "_parse_u64_done")
-    asm.madd(0, 0, 3, 2)  # acc = acc * 10 + digit
+    asm.b_cond("hi", "_parse_u64_err")
+    asm.madd(0, 0, 3, 2)  # acc = acc * 10 + digit (cannot overflow since prev acc <= 1e7)
+    asm.cmp(0, 4)
+    asm.b_cond("hi", "_parse_u64_err")
     asm.add_imm(1, 1, 1)
     asm.b("_parse_u64_loop")
+    asm.label("_parse_u64_err")
+    emit_exit(asm, 2)
     asm.label("_parse_u64_done")
     asm.ret()
 
@@ -266,7 +281,7 @@ def emit_demean_col(asm: Arm64Asm) -> None:
 
 
 def emit_fw_solve(asm: Arm64Asm) -> None:
-    """Frank-Wolfe simplex solver with exact line search in dual-column 4-accumulator NEON FP64.
+    """Frank-Wolfe simplex solver with exact line search in quad-column 8-accumulator NEON FP64.
 
     Input:
       x0 = R, x1 = R_pad (even), x2 = C, x3 = C_pad (even),
@@ -1223,27 +1238,85 @@ def emit_main(asm: Arm64Asm) -> None:
     asm.movz(1, 64)  # min_size = 64
     asm.bl("_open_mmap_ro")  # returns x0 = mapped_ptr, x1 = file_size
     asm.mov(22, 0)  # x22 = mapped_ptr
+    asm.mov(28, 1)  # x28 = file_size
 
     # Verify magic == MAGIC_IN
     asm.ldr(2, 22, 0)
     asm.mov_imm64(3, MAGIC_IN)
     asm.cmp(2, 3)
     asm.b_cond("eq", "_magic_ok")
+    asm.label("_bad_input")
     emit_exit(asm, 2)
+    asm.label("_nonfinite_input")
+    emit_exit(asm, 6)
 
     asm.label("_magic_ok")
-    # Load header fields into temp registers before workspace mmap
+    # Load header fields and validate bounds before any multiplication or allocation
     asm.ldr(23, 22, 8)  # N
     asm.ldr(24, 22, 16)  # T
     asm.ldr(25, 22, 24)  # N0
     asm.ldr(26, 22, 32)  # T0
     asm.ldr(27, 22, 40)  # B_placebo
+
+    # Require 3 <= N <= MAX_PANEL_DIM and 3 <= T <= MAX_PANEL_DIM
+    asm.mov_imm64(4, MAX_PANEL_DIM)
+    asm.cmp_imm(23, 3)
+    asm.b_cond("lo", "_bad_input")
+    asm.cmp(23, 4)
+    asm.b_cond("hi", "_bad_input")
+    asm.cmp_imm(24, 3)
+    asm.b_cond("lo", "_bad_input")
+    asm.cmp(24, 4)
+    asm.b_cond("hi", "_bad_input")
+
+    # Require 1 <= N0 < N and 2 <= T0 < T
+    asm.cbz(25, "_bad_input")
+    asm.cmp(25, 23)
+    asm.b_cond("hs", "_bad_input")
+    asm.cmp_imm(26, 2)
+    asm.b_cond("lo", "_bad_input")
+    asm.cmp(26, 24)
+    asm.b_cond("hs", "_bad_input")
+
+    # Require M_diff = N0 * (T0 - 1) >= 2 (avoid div-by-zero in sample variance)
+    asm.sub_imm(5, 26, 1)
+    asm.mul(5, 25, 5)
+    asm.cmp_imm(5, 2)
+    asm.b_cond("lo", "_bad_input")
+
+    # Require N * T <= MAX_PANEL_CELLS (cannot overflow since N, T <= 1e5) and file_size >= 64 + 8*N*T
+    asm.mul(5, 23, 24)  # x5 = N * T
+    asm.mov_imm64(6, MAX_PANEL_CELLS)
+    asm.cmp(5, 6)
+    asm.b_cond("hi", "_bad_input")
+    asm.lsl_imm(6, 5, 3)  # 8 * N * T
+    asm.add_imm(6, 6, 64)  # 64 + 8 * N * T
+    asm.cmp(28, 6)
+    asm.b_cond("lo", "_bad_input")
+
+    # Optional B_override from argv[3], then validate B_placebo <= MAX_B_PLACEBO
     asm.cmp_imm(20, 4)
     asm.b_cond("lt", "_no_b_override")
     asm.ldr(0, 21, 24)  # argv[3]
     asm.bl("_parse_u64")
     asm.mov(27, 0)
     asm.label("_no_b_override")
+    asm.mov_imm64(6, MAX_B_PLACEBO)
+    asm.cmp(27, 6)
+    asm.b_cond("hi", "_bad_input")
+
+    # Reject any non-finite (NaN or +/-Inf) FP64 entry in Y[0 .. N*T - 1]:
+    # IEEE-754 binary64 exponent bits [62:52] == 0x7FF (2047) iff NaN or Inf
+    asm.mul(5, 23, 24)
+    asm.add_imm(6, 22, 64)
+    asm.label("_chk_fin_loop")
+    asm.ldr(7, 6, 0)
+    asm.ubfx(8, 7, 52, 11)
+    asm.cmp_imm(8, 2047)
+    asm.b_cond("eq", "_nonfinite_input")
+    asm.add_imm(6, 6, 8)
+    asm.subs_imm(5, 5, 1)
+    asm.b_cond("ne", "_chk_fin_loop")
 
     # Compute sizes for single anonymous mmap:
     # N1 = N - N0, T1 = T - T0

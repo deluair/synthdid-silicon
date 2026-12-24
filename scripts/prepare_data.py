@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
-"""Prepare canonical California Proposition 99 panel binary and manifest.
+"""Verify or rebuild canonical California Proposition 99 panel binary against pinned manifest.
 
 Primary source:
   https://raw.githubusercontent.com/synth-inference/synthdid/master/data/california_prop99.csv
   - Abadie, Diamond & Hainmueller (2010), JASA 105(490): 493-505
   - Arkhangelsky, Athey, Hirshberg, Imbens & Wager (2021), AER 111(12): 4088-4118
+
+Default mode (`--verify`) is strictly read-only: it verifies on-disk CSV and `.bin`
+SHA-256 digests against the pinned committed `data/manifest.json` and fails on any
+mismatch (never overwrites expected hashes).
 """
 
 from __future__ import annotations
 
+import argparse
 import csv
 import hashlib
 import json
@@ -30,8 +35,32 @@ DEFAULT_SEED = 202109901
 DEFAULT_FLAGS = 3  # bit 0: exact LOO placebos, bit 1: compute SC & DiD
 
 
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
 def sha256_file(path: pathlib.Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    return sha256_bytes(path.read_bytes())
+
+
+def pack_panel_bytes(
+    Y_rows: list[list[float]],
+    N0: int,
+    T0: int,
+    B_placebo: int = DEFAULT_B_PLACEBO,
+    seed: int = DEFAULT_SEED,
+    flags: int = DEFAULT_FLAGS,
+) -> bytes:
+    N = len(Y_rows)
+    T = len(Y_rows[0])
+    for row in Y_rows:
+        if len(row) != T:
+            raise ValueError("Panel must be rectangular")
+    header = struct.pack("<QQQQQQQQ", MAGIC_IN, N, T, N0, T0, B_placebo, seed, flags)
+    payload = bytearray(header)
+    for row in Y_rows:
+        payload.extend(struct.pack(f"<{T}d", *row))
+    return bytes(payload)
 
 
 def pack_panel_bin(
@@ -43,16 +72,10 @@ def pack_panel_bin(
     seed: int = DEFAULT_SEED,
     flags: int = DEFAULT_FLAGS,
 ) -> dict:
+    payload = pack_panel_bytes(Y_rows, N0=N0, T0=T0, B_placebo=B_placebo, seed=seed, flags=flags)
+    out_path.write_bytes(payload)
     N = len(Y_rows)
     T = len(Y_rows[0])
-    for row in Y_rows:
-        if len(row) != T:
-            raise ValueError("Panel must be rectangular")
-    header = struct.pack("<QQQQQQQQ", MAGIC_IN, N, T, N0, T0, B_placebo, seed, flags)
-    payload = bytearray(header)
-    for row in Y_rows:
-        payload.extend(struct.pack(f"<{T}d", *row))
-    out_path.write_bytes(bytes(payload))
     return {
         "N": N,
         "T": T,
@@ -64,20 +87,20 @@ def pack_panel_bin(
         "seed": seed,
         "flags": flags,
         "bytes": len(payload),
-        "sha256": sha256_file(out_path),
+        "sha256": sha256_bytes(payload),
     }
 
 
-def main() -> None:
-    if not CSV_PATH.exists():
-        raise FileNotFoundError(f"Missing primary CSV: {CSV_PATH}")
+def load_prop99_csv(csv_path: pathlib.Path) -> tuple[list[list[float]], int, int, list[str], list[str], list[int], int]:
+    if not csv_path.exists():
+        raise FileNotFoundError(f"Missing primary CSV: {csv_path}")
 
     records: dict[tuple[str, int], tuple[float, int]] = {}
     states_set: set[str] = set()
     years_set: set[int] = set()
     row_count = 0
 
-    with CSV_PATH.open("r", encoding="utf-8", newline="") as f:
+    with csv_path.open("r", encoding="utf-8", newline="") as f:
         reader = csv.DictReader(f, delimiter=";")
         for row in reader:
             s = row["State"].strip()
@@ -91,9 +114,12 @@ def main() -> None:
 
     states = sorted(states_set)
     years = sorted(years_set)
-    assert len(states) == 39, f"Expected 39 states, got {len(states)}"
-    assert len(years) == 31, f"Expected 31 years, got {len(years)}"
-    assert row_count == 39 * 31 == 1209, f"Expected 1209 rows, got {row_count}"
+    if len(states) != 39:
+        raise ValueError(f"Expected 39 states, got {len(states)}")
+    if len(years) != 31:
+        raise ValueError(f"Expected 31 years, got {len(years)}")
+    if row_count != 39 * 31:
+        raise ValueError(f"Expected 1209 rows, got {row_count}")
 
     treated_states = [s for s in states if any(records[(s, y)][1] == 1 for y in years)]
     control_states = [s for s in states if s not in treated_states]
@@ -101,55 +127,130 @@ def main() -> None:
 
     N0 = len(control_states)
     T0 = min(idx for idx, y in enumerate(years) if any(records[(s, y)][1] == 1 for s in ordered_states))
-
     Y_rows = [[records[(s, y)][0] for y in years] for s in ordered_states]
-    bin_info = pack_panel_bin(BIN_PATH, Y_rows, N0=N0, T0=T0)
+    return Y_rows, N0, T0, treated_states, control_states, years, row_count
 
-    manifest = {
-        "dataset": "California Proposition 99 Tobacco Control Program (1970-2000)",
-        "source_url": SOURCE_URL,
-        "csv_file": "data/california_prop99.csv",
-        "csv_sha256": sha256_file(CSV_PATH),
-        "csv_rows": row_count,
-        "binary_file": "data/california_prop99.bin",
-        "binary_sha256": bin_info["sha256"],
-        "binary_bytes": bin_info["bytes"],
-        "binary_header_format": "64B: <8Q (magic, N, T, N0, T0, B_placebo, seed, flags) + N*T row-major FP64",
-        "dimensions": {
-            "N": bin_info["N"],
-            "T": bin_info["T"],
-            "N0": N0,
-            "N1": bin_info["N1"],
-            "T0": T0,
-            "T1": bin_info["T1"],
-            "pre_years": [years[0], years[T0 - 1]],
-            "post_years": [years[T0], years[-1]],
-        },
-        "treated_states": treated_states,
-        "control_states": control_states,
-        "years": years,
-        "default_inference": {
-            "B_placebo": DEFAULT_B_PLACEBO,
-            "seed": DEFAULT_SEED,
-            "flags": DEFAULT_FLAGS,
-        },
-        "published_benchmarks": {
-            "aer_2021_tau_sdid": -15.60383,
-            "aer_2021_tau_sc": -19.61966,
-            "aer_2021_tau_did": -27.34911,
-            "outcome_unit": "cigarette packs per capita (annual)",
-        },
-        "citations": [
-            "Abadie, Alberto, Alexis Diamond, and Jens Hainmueller (2010). Synthetic Control Methods for Comparative Case Studies: Estimating the Effect of California's Tobacco Control Program. Journal of the American Statistical Association, 105(490), 493-505.",
-            "Arkhangelsky, Dmitry, Susan Athey, David A. Hirshberg, Guido W. Imbens, and Stefan Wager (2021). Synthetic Difference-in-Differences. American Economic Review, 111(12), 4088-4118.",
-        ],
+
+def verify_manifest(
+    manifest_path: pathlib.Path = MANIFEST_PATH,
+    csv_path: pathlib.Path = CSV_PATH,
+    bin_path: pathlib.Path = BIN_PATH,
+) -> dict:
+    """Strictly verify on-disk CSV and binary hashes against the pinned committed manifest.
+
+    Never writes or mutates any file. Raises ValueError on any digest, size, or repack mismatch.
+    """
+    if not manifest_path.exists():
+        raise FileNotFoundError(f"Missing pinned manifest: {manifest_path}")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+    if not csv_path.exists():
+        raise FileNotFoundError(f"Missing primary CSV: {csv_path}")
+    actual_csv_sha = sha256_file(csv_path)
+    expected_csv_sha = manifest["csv_sha256"]
+    if actual_csv_sha != expected_csv_sha:
+        raise ValueError(
+            f"CSV SHA-256 mismatch: expected pinned {expected_csv_sha}, got {actual_csv_sha}"
+        )
+
+    if not bin_path.exists():
+        raise FileNotFoundError(f"Missing binary panel: {bin_path}")
+    actual_bin_bytes = bin_path.stat().st_size
+    expected_bin_bytes = int(manifest["binary_bytes"])
+    if actual_bin_bytes != expected_bin_bytes:
+        raise ValueError(
+            f"Binary size mismatch: expected {expected_bin_bytes} B, got {actual_bin_bytes} B"
+        )
+    actual_bin_sha = sha256_file(bin_path)
+    expected_bin_sha = manifest["binary_sha256"]
+    if actual_bin_sha != expected_bin_sha:
+        raise ValueError(
+            f"Binary SHA-256 mismatch: expected pinned {expected_bin_sha}, got {actual_bin_sha}"
+        )
+
+    # Prove in memory that CSV deterministically repacks to the exact pinned binary digest
+    Y_rows, N0, T0, _, _, _, row_count = load_prop99_csv(csv_path)
+    if row_count != int(manifest["csv_rows"]):
+        raise ValueError(f"CSV row count mismatch: expected {manifest['csv_rows']}, got {row_count}")
+    inf = manifest["default_inference"]
+    repacked = pack_panel_bytes(
+        Y_rows,
+        N0=N0,
+        T0=T0,
+        B_placebo=int(inf["B_placebo"]),
+        seed=int(inf["seed"]),
+        flags=int(inf["flags"]),
+    )
+    repacked_sha = sha256_bytes(repacked)
+    if repacked_sha != expected_bin_sha:
+        raise ValueError(
+            f"Repacked binary SHA-256 mismatch: expected {expected_bin_sha}, got {repacked_sha}"
+        )
+
+    return {
+        "csv_sha256": actual_csv_sha,
+        "binary_sha256": actual_bin_sha,
+        "binary_bytes": actual_bin_bytes,
     }
 
-    MANIFEST_PATH.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    print(
-        f"Prepared {BIN_PATH.name} ({bin_info['bytes']} B, sha256={bin_info['sha256'][:16]}...) "
-        f"and {MANIFEST_PATH.name}"
+
+def rebuild_binary(
+    manifest_path: pathlib.Path = MANIFEST_PATH,
+    csv_path: pathlib.Path = CSV_PATH,
+    bin_path: pathlib.Path = BIN_PATH,
+) -> dict:
+    """Rebuild binary panel from pinned CSV after verifying CSV SHA-256 against manifest."""
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    actual_csv_sha = sha256_file(csv_path)
+    if actual_csv_sha != manifest["csv_sha256"]:
+        raise ValueError(
+            f"Refusing to rebuild from modified CSV: expected {manifest['csv_sha256']}, got {actual_csv_sha}"
+        )
+    Y_rows, N0, T0, _, _, _, _ = load_prop99_csv(csv_path)
+    inf = manifest["default_inference"]
+    bin_info = pack_panel_bin(
+        bin_path,
+        Y_rows,
+        N0=N0,
+        T0=T0,
+        B_placebo=int(inf["B_placebo"]),
+        seed=int(inf["seed"]),
+        flags=int(inf["flags"]),
     )
+    if bin_info["sha256"] != manifest["binary_sha256"]:
+        raise ValueError(
+            f"Rebuilt binary digest {bin_info['sha256']} != pinned {manifest['binary_sha256']}"
+        )
+    return bin_info
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--verify",
+        action="store_true",
+        help="Read-only SHA-256 verification against pinned data/manifest.json (default)",
+    )
+    mode.add_argument(
+        "--rebuild",
+        action="store_true",
+        help="Regenerate data/california_prop99.bin after verifying pinned CSV SHA-256",
+    )
+    args = parser.parse_args()
+
+    if args.rebuild:
+        info = rebuild_binary()
+        print(
+            f"Rebuilt {BIN_PATH.name} ({info['bytes']} B, sha256={info['sha256'][:16]}...) "
+            "matching pinned data/manifest.json"
+        )
+    else:
+        info = verify_manifest()
+        print(
+            f"VERIFIED pinned manifest: CSV sha256={info['csv_sha256'][:16]}... | "
+            f"BIN {info['binary_bytes']} B sha256={info['binary_sha256'][:16]}..."
+        )
 
 
 if __name__ == "__main__":

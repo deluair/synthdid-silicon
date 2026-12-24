@@ -106,9 +106,21 @@
     "flags": 3
   },
   "published_benchmarks": {
-    "aer_2021_tau_sdid": -15.60383,
-    "aer_2021_tau_sc": -19.61966,
-    "aer_2021_tau_did": -27.34911,
+    "aer_2021_table1_published_rounded": {
+      "tau_sdid": -15.6,
+      "tau_sc": -19.6,
+      "tau_did": -27.3,
+      "se_sdid_placebo_paper_seed": 8.4,
+      "source": "Arkhangelsky et al. (2021, AER 111(12): 4088-4118), Table 1"
+    },
+    "full_precision_algorithm_replication": {
+      "tau_sdid": -15.603827872733817,
+      "tau_sc": -19.619663470943998,
+      "tau_did": -27.349111083614893,
+      "se_exact_38_loo": 9.370998652681687,
+      "se_placebo_b2000_splitmix64": 9.37894819923961,
+      "note": "Exact synth-inference/synthdid Algorithm 1 (100-iter FW -> sparsify -> 10,000-iter FW) & Algorithm 4 replication on this pinned CSV; differs from Table 1's 8.4 SE only by placebo RNG seed/sample size."
+    },
     "outcome_unit": "cigarette packs per capita (annual)"
   },
   "citations": [

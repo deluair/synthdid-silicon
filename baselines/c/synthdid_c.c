@@ -8,6 +8,7 @@
  * as dist/synthdid_arm64.
  */
 
+#include <errno.h>
 #include <fcntl.h>
 #include <math.h>
 #include <stdint.h>
@@ -16,10 +17,14 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
-#define MAGIC_IN  0x5344494453494C31ULL
-#define MAGIC_OUT 0x53444F5554303031ULL
+#define MAGIC_IN        0x5344494453494C31ULL
+#define MAGIC_OUT       0x53444F5554303031ULL
+#define MAX_PANEL_DIM   100000ULL
+#define MAX_PANEL_CELLS 100000000ULL
+#define MAX_B_PLACEBO   10000000ULL
 
 static inline uint64_t read_cntvct(void) {
 #if defined(__aarch64__)
@@ -27,7 +32,9 @@ static inline uint64_t read_cntvct(void) {
     __asm__ volatile("mrs %0, cntvct_el0" : "=r"(v));
     return v;
 #else
-    return 0;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 #endif
 }
 
@@ -39,6 +46,18 @@ static inline uint64_t read_cntfrq(void) {
 #else
     return 1000000000ULL;
 #endif
+}
+
+static int parse_u64_strict(const char *s, uint64_t max_val, uint64_t *out) {
+    if (!s || *s == '\0') return 0;
+    uint64_t acc = 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p != '\0'; p++) {
+        if (*p < '0' || *p > '9') return 0;
+        acc = acc * 10ULL + (uint64_t)(*p - '0');
+        if (acc > max_val) return 0;
+    }
+    *out = acc;
+    return 1;
 }
 
 static inline uint64_t splitmix64(uint64_t *state) {
@@ -367,12 +386,39 @@ int main(int argc, char **argv) {
     }
     uint64_t N = hdr[1], T = hdr[2], N0 = hdr[3], T0 = hdr[4];
     uint64_t B_placebo = hdr[5], seed = hdr[6], flags = hdr[7];
+    if (N < 3 || N > MAX_PANEL_DIM || T < 3 || T > MAX_PANEL_DIM) {
+        fprintf(stderr, "Invalid panel dimensions N=%llu T=%llu\n",
+                (unsigned long long)N, (unsigned long long)T);
+        return 2;
+    }
+    if (N0 < 1 || N0 >= N || T0 < 2 || T0 >= T || N0 * (T0 - 1) < 2) {
+        fprintf(stderr, "Invalid split N0=%llu T0=%llu\n",
+                (unsigned long long)N0, (unsigned long long)T0);
+        return 2;
+    }
+    uint64_t n_cells = N * T;
+    if (n_cells > MAX_PANEL_CELLS || (uint64_t)st.st_size < 64ULL + 8ULL * n_cells) {
+        fprintf(stderr, "Truncated or oversized panel payload\n");
+        return 2;
+    }
     if (argc >= 4) {
-        B_placebo = strtoull(argv[3], NULL, 10);
+        if (!parse_u64_strict(argv[3], MAX_B_PLACEBO, &B_placebo)) {
+            fprintf(stderr, "Invalid B_override: %s\n", argv[3]);
+            return 2;
+        }
+    } else if (B_placebo > MAX_B_PLACEBO) {
+        fprintf(stderr, "Invalid B_placebo=%llu\n", (unsigned long long)B_placebo);
+        return 2;
     }
     uint64_t N1 = N - N0;
     uint64_t T1 = T - T0;
     const double *Y = (const double *)((const uint8_t *)mapped + 64);
+    for (uint64_t k = 0; k < n_cells; k++) {
+        if (!isfinite(Y[k])) {
+            fprintf(stderr, "Non-finite value in Y at index %llu\n", (unsigned long long)k);
+            return 6;
+        }
+    }
 
     uint64_t N0_pad = (N0 + 1ULL) & ~1ULL;
     uint64_t T0_pad = (T0 + 1ULL) & ~1ULL;
@@ -398,6 +444,13 @@ int main(int argc, char **argv) {
     uint64_t B_run = (B_placebo > 0 && N0 > N1) ? B_placebo : 0;
     double *exact_taus = (double *)calloc(n_exact + 1, sizeof(double));
     double *placebo_taus = (double *)calloc(B_run + 1, sizeof(double));
+
+    if (!ws.Yc || !ws.A_buf || !ws.b_buf || !ws.Ax_buf || !ws.err_buf ||
+        !ws.om_tmp || !ws.lam_tmp || !ws.perm || !omega_sdid || !lambda_sdid ||
+        !omega_sc || !warm_om || !exact_taus || !placebo_taus) {
+        fprintf(stderr, "Allocation failure\n");
+        return 3;
+    }
 
     uint64_t t_start = read_cntvct();
 
@@ -528,6 +581,10 @@ int main(int argc, char **argv) {
     /* Write binary output */
     size_t out_bytes = 128 + (N0 + T0 + N0 + n_exact + B_run) * sizeof(double);
     uint8_t *out_buf = (uint8_t *)calloc(1, out_bytes);
+    if (!out_buf) {
+        fprintf(stderr, "Allocation failure for output buffer\n");
+        return 3;
+    }
     uint64_t *oh = (uint64_t *)out_buf;
     double *od = (double *)out_buf;
     oh[0] = MAGIC_OUT;

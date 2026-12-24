@@ -4,5 +4,6 @@ __pycache__/
 .ruff_cache/
 .venv/
 dist/synthdid_c
+dist/synthdid_c_simd
 *.log
 .DS_Store

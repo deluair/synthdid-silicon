@@ -8,12 +8,16 @@ import subprocess
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 BIN_PATH = ROOT / "dist" / "synthdid_arm64"
+C_BIN_PATH = ROOT / "dist" / "synthdid_c"
+C_SIMD_BIN_PATH = ROOT / "dist" / "synthdid_c_simd"
 
 PRIVATE_PATH_RE = re.compile(r"/Users/[A-Za-z0-9_.-]+|/Volumes/[A-Za-z0-9_.-]+")
 
 
-def test_binary_exists_and_size_under_64kib() -> None:
+def test_binaries_exist_and_arm64_under_64kib() -> None:
     assert BIN_PATH.exists(), f"Missing ARM64 binary: {BIN_PATH}"
+    assert C_BIN_PATH.exists(), f"Missing strict C binary: {C_BIN_PATH}"
+    assert C_SIMD_BIN_PATH.exists(), f"Missing NEON-SIMD C binary: {C_SIMD_BIN_PATH}"
     size = BIN_PATH.stat().st_size
     assert 4096 <= size <= 65536, f"Binary size {size} B outside [4096, 65536]"
 
@@ -25,7 +29,8 @@ def test_zero_undefined_symbols() -> None:
         text=True,
         check=False,
     )
-    # Standalone syscall-only Mach-O has no symtab entries -> stdout must be empty
+    assert proc.returncode == 0, f"nm -u failed (rc={proc.returncode}): {proc.stderr}"
+    # Standalone syscall-only Mach-O has no imported symbols -> stdout must be empty
     assert proc.stdout.strip() == "", f"Unexpected undefined symbols: {proc.stdout}"
 
 
@@ -49,7 +54,11 @@ def test_neon_opcodes_and_clean_prologues() -> None:
     )
     disasm = proc.stdout
     assert ".long" not in disasm, "Found undecodable .long instruction word in __text"
-    assert re.search(r"mov\s+x\d+,\s*sp", disasm) is None, "Found prohibited mov x*, sp in binary"
+    # Reject both literal `mov xN, sp` and misencoded reg-31 SP moves (`mov xN, xzr`)
+    assert re.search(r"mov\s+x\d+,\s*sp\b", disasm) is None, "Found prohibited mov x*, sp in binary"
+    assert re.search(r"mov\s+x\d+,\s*xzr\b", disasm) is None, (
+        "Found suspicious mov x*, xzr (possible reg-31 SP encoding bug)"
+    )
 
     neon_alu = re.findall(r"\t(?:fmla|fadd|fsub|fmul|dup|eor)\.(?:2d|16b)|\tfaddp\t", disasm)
     neon_mem = re.findall(r"\t(?:ldp|stp|ldr|str)\tq\d+", disasm)

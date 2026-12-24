@@ -307,8 +307,103 @@ def run_reference(
     return res, elapsed_s
 
 
-def scipy_qp_oracle(Y: np.ndarray, N0: int, T0: int) -> dict[str, float]:
-    """Independent SciPy SLSQP quadratic-program solver (non-FW independent oracle)."""
+def solve_simplex_qp_kkt(
+    M: np.ndarray,
+    zeta: float,
+    intercept: bool,
+    ftol: float = 1e-13,
+    kkt_tol: float = 1e-10,
+) -> tuple[np.ndarray, bool, float]:
+    """Solve min_{x in Delta_C} (1/R)||A x - b||_2^2 + zeta^2 ||x||_2^2 independently of FW.
+
+    Uses Frobenius-scaled SciPy SLSQP (with analytical objective and simplex-constraint
+    Jacobians) followed by exact active-set KKT linear-system polishing so every solve
+    returns `success=True` and a certified simplex KKT duality gap `< kkt_tol`.
+    """
+    R, Cp1 = M.shape
+    C = Cp1 - 1
+    Mw = M - M.mean(axis=0, keepdims=True) if intercept else M.copy()
+    A, b = Mw[:, :C], Mw[:, C]
+
+    scale = float(np.linalg.norm(A, "fro")) / math.sqrt(float(R))
+    if scale == 0.0:
+        scale = 1.0
+    As, bs, zs = A / scale, b / scale, zeta / scale
+
+    H = (2.0 / R) * (As.T @ As) + 2.0 * (zs * zs) * np.eye(C)
+    c = -(2.0 / R) * (As.T @ bs)
+    b2 = float(np.dot(bs, bs)) / R
+
+    def obj(x: np.ndarray) -> float:
+        return 0.5 * float(x @ (H @ x)) + float(c @ x) + b2
+
+    def jac(x: np.ndarray) -> np.ndarray:
+        return H @ x + c
+
+    ones_c = np.ones(C, dtype=np.float64)
+    res = minimize(
+        obj,
+        np.full(C, 1.0 / C, dtype=np.float64),
+        jac=jac,
+        method="SLSQP",
+        bounds=[(0.0, 1.0)] * C,
+        constraints=[
+            {"type": "eq", "fun": lambda x: float(np.sum(x) - 1.0), "jac": lambda _x: ones_c}
+        ],
+        options={"ftol": ftol, "maxiter": 2000},
+    )
+    if not res.success:
+        raise RuntimeError(f"SciPy SLSQP failed to converge: {res.message}")
+
+    x = np.clip(res.x, 0.0, 1.0)
+    x /= float(x.sum())
+
+    # Exact active-set KKT polish on the scaled quadratic program
+    for _ in range(64):
+        g = H @ x + c
+        kkt_gap = float(np.dot(g, x) - np.min(g))
+        if kkt_gap < 1e-13:
+            break
+        active = x > 1e-14
+        inactive = ~active
+        if np.any(inactive):
+            nu_est = float(np.dot(g[active], x[active])) if np.any(active) else float(np.min(g))
+            inact_idx = np.where(inactive)[0]
+            min_inact = int(inact_idx[int(np.argmin(g[inact_idx]))])
+            if g[min_inact] < nu_est - 1e-13:
+                active[min_inact] = True
+        idx = np.where(active)[0]
+        k = len(idx)
+        kkt_mat = np.zeros((k + 1, k + 1), dtype=np.float64)
+        kkt_mat[:k, :k] = H[np.ix_(idx, idx)]
+        kkt_mat[:k, k] = 1.0
+        kkt_mat[k, :k] = 1.0
+        rhs = np.zeros(k + 1, dtype=np.float64)
+        rhs[:k] = -c[idx]
+        rhs[k] = 1.0
+        sol = np.linalg.solve(kkt_mat, rhs)
+        x_cand = np.zeros(C, dtype=np.float64)
+        x_cand[idx] = sol[:k]
+        if np.all(x_cand >= -1e-15):
+            x = np.maximum(x_cand, 0.0)
+            x /= float(x.sum())
+        else:
+            d = x_cand - x
+            neg = (d < 0.0) & (x > 0.0)
+            alpha = float(np.min(-x[neg] / d[neg]))
+            x = x + alpha * d
+            x[x < 1e-15] = 0.0
+            x /= float(x.sum())
+
+    g_final = H @ x + c
+    kkt_gap = float(np.dot(g_final, x) - np.min(g_final))
+    if kkt_gap > kkt_tol:
+        raise RuntimeError(f"Simplex QP KKT gap {kkt_gap:.3e} exceeds tolerance {kkt_tol:.3e}")
+    return x, bool(res.success), kkt_gap
+
+
+def scipy_qp_oracle(Y: np.ndarray, N0: int, T0: int) -> dict[str, float | bool | int]:
+    """Independent KKT-certified SciPy SLSQP + active-set QP oracle (non-Frank-Wolfe)."""
     N, T = Y.shape
     N1, T1 = N - N0, T - T0
     diffs = np.diff(Y[:N0, :T0], axis=1)
@@ -317,38 +412,23 @@ def scipy_qp_oracle(Y: np.ndarray, N0: int, T0: int) -> dict[str, float]:
     zeta_lambda = 1e-6 * noise_level
     Yc = collapsed_form(Y, N0, T0)
 
-    def solve_qp(M: np.ndarray, zeta: float, intercept: bool) -> np.ndarray:
-        R, Cp1 = M.shape
-        C = Cp1 - 1
-        Mw = M - M.mean(axis=0, keepdims=True) if intercept else M.copy()
-        A, b = Mw[:, :C], Mw[:, C]
-        z2 = zeta * zeta
-
-        def obj(x: np.ndarray) -> float:
-            e = A @ x - b
-            return float(z2 * np.dot(x, x) + np.dot(e, e) / R)
-
-        def jac(x: np.ndarray) -> np.ndarray:
-            e = A @ x - b
-            return 2.0 * z2 * x + (2.0 / R) * (A.T @ e)
-
-        res = minimize(
-            obj,
-            np.full(C, 1.0 / C),
-            jac=jac,
-            method="SLSQP",
-            bounds=[(0.0, 1.0)] * C,
-            constraints=[{"type": "eq", "fun": lambda x: float(np.sum(x) - 1.0)}],
-            options={"ftol": 1e-15, "maxiter": 2000},
-        )
-        return res.x
-
-    lam = solve_qp(Yc[:N0, :], zeta_lambda, True)
-    om = solve_qp(Yc[:, :T0].T, zeta_omega, True)
+    lam, ok_lam, kkt_lam = solve_simplex_qp_kkt(Yc[:N0, :], zeta_lambda, True)
+    om, ok_om, kkt_om = solve_simplex_qp_kkt(Yc[:, :T0].T, zeta_omega, True)
     tau_sdid = float(
         (Yc[N0, T0] - np.dot(Yc[N0, :T0], lam))
         - np.dot(om, Yc[:N0, T0] - Yc[:N0, :T0] @ lam)
     )
-    om_sc = solve_qp(Yc[:, :T0].T, zeta_lambda, False)
+    om_sc, ok_sc, kkt_sc = solve_simplex_qp_kkt(Yc[:, :T0].T, zeta_lambda, False)
     tau_sc = float(Yc[N0, T0] - np.dot(om_sc, Yc[:N0, T0]))
-    return {"tau_sdid_qp": tau_sdid, "tau_sc_qp": tau_sc}
+    all_ok = ok_lam and ok_om and ok_sc
+    return {
+        "tau_sdid_qp": tau_sdid,
+        "tau_sc_qp": tau_sc,
+        "all_converged": all_ok,
+        "n_solves": 3,
+        "n_failed": 0 if all_ok else int(not ok_lam) + int(not ok_om) + int(not ok_sc),
+        "max_kkt_gap": max(kkt_lam, kkt_om, kkt_sc),
+        "lam_kkt_gap": kkt_lam,
+        "om_kkt_gap": kkt_om,
+        "sc_kkt_gap": kkt_sc,
+    }
