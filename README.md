@@ -48,15 +48,15 @@ All native binaries are timed in **interleaved rotating trials** (`9` trials for
 | **Single Fit (`B=0`, SDID + SC + DiD)** | C NEON Intrinsics (`quad-col`, `33.38 KiB`) | `1.85 ms` | `4.21 ms` | — | `0.82×` (`C NEON 1.21× faster`) |
 | | **Raw ARM64 NEON (`16.25 KiB`, `0` syms)** | **`2.25 ms`** | **`4.56 ms`** | — | **`1.00×` (baseline)** |
 | | C Reassociated (`-fassociative-math`) | `3.23 ms` | — | — | `1.44×` faster |
-| | C Strict IEEE-754 (`clang -O3`, `33.37 KiB`) | `3.23 ms` | `5.48 ms` | — | `1.44×` faster |
+| | C Strict IEEE-754 (`clang -O3 -mcpu=native`, `33.37 KiB`) | `3.23 ms` | `5.48 ms` | — | `1.44×` faster |
 | **`B=200` + 38 Exact (`239` solves)** | C NEON Intrinsics (`quad-col`, `33.38 KiB`) | `148.57 ms` | `152.18 ms` | `1,609 solves/s` | `0.80×` (`C NEON 1.24× faster`) |
 | | **Raw ARM64 NEON (`16.25 KiB`, `0` syms)** | **`184.89 ms`** | **`187.97 ms`** | **`1,293 solves/s`** | **`1.00×` (baseline)** |
 | | C Reassociated (`-fassociative-math`) | `261.63 ms` | — | `914 solves/s` | `1.42×` faster |
-| | C Strict IEEE-754 (`clang -O3`, `33.37 KiB`) | `262.48 ms` | `265.92 ms` | `911 solves/s` | `1.42×` faster |
+| | C Strict IEEE-754 (`clang -O3 -mcpu=native`, `33.37 KiB`) | `262.48 ms` | `265.92 ms` | `911 solves/s` | `1.42×` faster |
 | | Python NumPy (Matched Vectorized FW) | `6,945.50 ms` | — | `34.4 solves/s` | `37.6×` faster |
 | **`B=2,000` + 38 Exact (`2,039` solves)** | C NEON Intrinsics (`quad-col`, `33.38 KiB`) | `1,397.93 ms` | `1,401.25 ms` | `1,459 solves/s` | `0.85×` (`C NEON 1.18× faster`) |
 | | **Raw ARM64 NEON (`16.25 KiB`, `0` syms)** | **`1,643.37 ms`** | **`1,646.10 ms`** | **`1,241 solves/s`** | **`1.00×` (baseline)** |
-| | C Strict IEEE-754 (`clang -O3`, `33.37 KiB`) | `2,389.21 ms` | `2,392.55 ms` | `853 solves/s` | `1.45×` faster |
+| | C Strict IEEE-754 (`clang -O3 -mcpu=native`, `33.37 KiB`) | `2,389.21 ms` | `2,392.55 ms` | `853 solves/s` | `1.45×` faster |
 | | C Reassociated (`-fassociative-math`) | `2,462.14 ms` | — | `828 solves/s` | `1.50×` faster |
 
 *(Separate non-FW verification timing, not compared as a warm-started placebo ratio: the cold-started unsparsified KKT-verified SciPy QP oracle completes all `38` exact LOO draws = `76` QP solves + treatment effects in `152.9 ms`, or `4.02 ms/draw`.)*
@@ -133,10 +133,10 @@ uv run --with numpy --with scipy --with matplotlib python3 scripts/benchmark.py
 
 > **Empirical Verdict (synthdid-silicon):** **No — Rust / C (LLVM) with explicit NEON intrinsics is strictly better here (`0.80×` vs matched NEON-C / LLVM).** Quad-col NEON-C beats raw ASM by 1.24× (0.80× on B=200, 0.82× on B=0) because LLVM schedules the Frank-Wolfe simplex projection & quad-column Gram updates more tightly. Because Rust (`rustc -C opt-level=3 -C target-cpu=native` + `std::arch::aarch64`) shares the same LLVM AArch64 backend as Clang `-O3 -mcpu=native`, Rust/C delivers faster execution, compile-time safety, `x86_64`/Linux portability, and easy multi-core scaling without raw assembly maintenance.
 
-| Comparison Dimension | Raw ARM64+NEON (this binary) | Matched NEON-C / LLVM (`-O3 -mcpu=native`) | Scalar-C (`-O3` no-vec) | High-Level Baseline |
+| Comparison Dimension | Raw ARM64+NEON (this binary) | Matched NEON-C / LLVM (`-O3 -mcpu=native`) | C Strict IEEE-754 (`-O3 -mcpu=native`) | High-Level Baseline |
 | :--- | :--- | :--- | :--- | :--- |
-| **Primary Workload** (`Prop 99 SDID B=200 + 38 Exact Placebos (239 solves)`) | **`185.0 ms (2.25 ms B=0)`** (`1.00×`) | `148.57 ms (1.85 ms B=0)` (**`0.80×`**) | `3.23 ms (B=0)` (`1.44×`) | SciPy QP (`10.0×` vs Python FW/QP) |
-| **Binary Footprint & Imports** | **`16,635 B`**, `110` NEON/Q ops, **`0` libc/libm imports** | `34,176 B` (`clang`/LLVM; same backend as `rustc`) | ~`34–51 KiB` (`libm`) | Runtime + packages (`100+ MiB`) |
+| **Primary Workload** (`Prop 99 SDID B=200 + 38 Exact Placebos (239 solves)`) | **`184.89 ms (2.25 ms B=0)`** (`1.00×`) | `148.57 ms (1.85 ms B=0)` (**`0.80×`**) | `262.48 ms (3.23 ms B=0)` (`1.42×` / `1.44×`) | Python NumPy FW: `6,945.50 ms` (`37.6×` slower) |
+| **Binary Footprint & Imports** | **`16,635 B`**, `110` NEON/Q ops, **`0` libc/libm imports** | `34,176 B` (`clang`/LLVM; same backend as `rustc`) | `34,168 B` (`33.37 KiB`, `libc`/`libm`) | Runtime + packages (`100+ MiB`) |
 | **Portability, Safety & Multi-Core** | macOS Apple Silicon only; manual ABI/register/bounds audit; single-core | Cross-platform (`arm64`/`x86_64`), memory-safe in Rust, trivial `rayon`/`pthread` | Cross-platform; compiler-checked | Cross-platform; rapid prototyping |
 
 *Cross-suite context (66 dual-audited Apple Silicon repos, `n = 62` algorithm-matched NEON-C baselines):* median raw ARM64+NEON vs. matched LLVM NEON-C is **`1.005×`** (IQR `[0.925×, 1.113×]`, geomean `1.025×`; `9` clear wins `>= 1.20×`, `10` modest wins `1.10×–1.19×`, `23` ties `0.95×–1.09×`, `20` LLVM wins `< 0.95×`). Across the program, **85%–95% of the speedup over Python/Stata/SciPy comes from leaving interpreted runtimes, redesigning algorithms, and writing explicit 128-bit NEON vectorization** — all of which Rust or C captures with full portability; pure raw ARM64 machine code pays off selectively in tight register-pressure, bitmask, or branchless sequential microkernels.
