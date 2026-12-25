@@ -186,56 +186,55 @@ def emit_compute_Ax(asm: Arm64Asm) -> None:
     """Compute Ax = A @ x using 128-bit NEON FP64 SIMD (column-major A, even R_pad).
 
     Input: x0 = A_ptr, x1 = x_ptr, x2 = Ax_ptr, x3 = R_pad (even), x4 = C.
-    Preserves x19-x28, d8-d15. Clobbers x5-x12, v0-v7.
+    Preserves x19-x28, d8-d15. Clobbers x5-x10, v0-v5.
     """
     asm.label("_compute_Ax")
-    # Zero Ax[0..R_pad-1] via 128-bit NEON
-    asm.eor_v16b(0, 0, 0)
+    # Zero Ax[0..R_pad-1] via 128-bit NEON (bottom-tested)
+    asm.movi_2d_zero(0)
     asm.mov(5, 2)  # ptr = Ax
     asm.lsr_imm(6, 3, 1)  # n_vec2 = R_pad / 2
-    asm.label("_cax_zero_loop")
     asm.cbz(6, "_cax_zero_done")
+    asm.label("_cax_zero_loop")
     asm.str_q_post(0, 5, 16)
-    asm.sub_imm(6, 6, 1)
-    asm.b("_cax_zero_loop")
+    asm.subs_imm(6, 6, 1)
+    asm.b_cond("ne", "_cax_zero_loop")
     asm.label("_cax_zero_done")
 
+    asm.cbz(4, "_cax_done")
     # Column stride in bytes = R_pad * 8
     asm.lsl_imm(7, 3, 3)  # x7 = col_stride_bytes
     asm.mov(8, 0)  # x8 = col_ptr
     asm.movz(9, 0)  # j = 0
     asm.label("_cax_col_loop")
-    asm.cmp(9, 4)
-    asm.b_cond("hs", "_cax_done")
     asm.ldr_d_reg_lsl3(1, 1, 9)  # d1 = x[j]
     asm.fcmp_d_zero(1)
     asm.b_cond("eq", "_cax_col_next")
-    asm.dup_2d_elem0(1, 1)  # v1.2d = [x[j], x[j]]
 
     asm.mov(5, 2)  # ax_p = Ax
     asm.mov(10, 8)  # c_p = col_ptr
     asm.lsr_imm(6, 3, 2)  # n_vec4 = R_pad / 4
-    asm.label("_cax_v4_loop")
     asm.cbz(6, "_cax_v4_done")
+    asm.label("_cax_v4_loop")
     asm.ldp_q(2, 3, 5, 0)
     asm.ldp_q_post(4, 5, 10, 32)
-    asm.fmla_2d(2, 4, 1)
-    asm.fmla_2d(3, 5, 1)
+    asm.fmla_2d_elem0(2, 4, 1)
+    asm.fmla_2d_elem0(3, 5, 1)
     asm.stp_q_post(2, 3, 5, 32)
-    asm.sub_imm(6, 6, 1)
-    asm.b("_cax_v4_loop")
+    asm.subs_imm(6, 6, 1)
+    asm.b_cond("ne", "_cax_v4_loop")
     asm.label("_cax_v4_done")
 
     asm.tbz(3, 1, "_cax_col_next")  # if (R_pad & 2) == 0, done
     asm.ldr_q(2, 5, 0)
     asm.ldr_q(4, 10, 0)
-    asm.fmla_2d(2, 4, 1)
+    asm.fmla_2d_elem0(2, 4, 1)
     asm.str_q(2, 5, 0)
 
     asm.label("_cax_col_next")
     asm.add(8, 8, 7)
     asm.add_imm(9, 9, 1)
-    asm.b("_cax_col_loop")
+    asm.cmp(9, 4)
+    asm.b_cond("lo", "_cax_col_loop")
     asm.label("_cax_done")
     asm.ret()
 
@@ -247,15 +246,15 @@ def emit_demean_col(asm: Arm64Asm) -> None:
     Clobbers x3-x5, v1-v4.
     """
     asm.label("_demean_col")
-    asm.eor_v16b(1, 1, 1)  # sum_v = 0
+    asm.movi_2d_zero(1)  # sum_v = 0
     asm.mov(3, 0)
     asm.lsr_imm(4, 2, 1)  # R_pad / 2
-    asm.label("_dm_sum_loop")
     asm.cbz(4, "_dm_sum_done")
+    asm.label("_dm_sum_loop")
     asm.ldr_q_post(2, 3, 16)
     asm.fadd_2d(1, 1, 2)
-    asm.sub_imm(4, 4, 1)
-    asm.b("_dm_sum_loop")
+    asm.subs_imm(4, 4, 1)
+    asm.b_cond("ne", "_dm_sum_loop")
     asm.label("_dm_sum_done")
     asm.faddp_d(1, 1)  # d1 = total sum
     asm.fmul_d(1, 1, 0)  # d1 = mu = sum * inv_R
@@ -263,19 +262,18 @@ def emit_demean_col(asm: Arm64Asm) -> None:
 
     asm.mov(3, 0)
     asm.lsr_imm(4, 2, 1)
-    asm.label("_dm_sub_loop")
     asm.cbz(4, "_dm_sub_done")
+    asm.label("_dm_sub_loop")
     asm.ldr_q(2, 3, 0)
     asm.fsub_2d(2, 2, 1)
     asm.str_q_post(2, 3, 16)
-    asm.sub_imm(4, 4, 1)
-    asm.b("_dm_sub_loop")
+    asm.subs_imm(4, 4, 1)
+    asm.b_cond("ne", "_dm_sub_loop")
     asm.label("_dm_sub_done")
 
     asm.cmp(2, 1)
     asm.b_cond("eq", "_dm_ret")
-    asm.ldr_d_lit(3, "c_zero")
-    asm.str_d_reg_lsl3(3, 0, 1)  # col[R] = 0.0
+    asm.str_reg_lsl3(31, 0, 1)  # col[R] = 0.0 (XZR)
     asm.label("_dm_ret")
     asm.ret()
 
@@ -355,56 +353,65 @@ def emit_fw_solve(asm: Arm64Asm) -> None:
     asm.mov(4, 22)
     asm.bl("_compute_Ax")
 
-    # Main FW loop: x28 = t = 0 .. max_iter - 1
+    # Main FW loop: x28 = t = 0 .. max_iter - 1 (bottom-tested)
+    asm.cbz(25, "_fw_done")
     asm.movz(28, 0)
     asm.label("_fw_iter_loop")
-    asm.cmp(28, 25)
-    asm.b_cond("hs", "_fw_done")
 
-    # 1. err[r] = Ax[r] - b[r] (NEON 2D)
+    # 1. err[r] = Ax[r] - b[r] (4-wide NEON 2D, bottom-tested)
     asm.ldr(0, 19, CTX_AX_PTR)
     asm.ldr(1, 19, CTX_B_PTR)
     asm.ldr(2, 19, CTX_ERR_PTR)
-    asm.lsr_imm(3, 21, 1)  # R_pad / 2
-    asm.label("_fw_err_loop")
-    asm.cbz(3, "_fw_err_done")
-    asm.ldr_q_post(0, 0, 16)
-    asm.ldr_q_post(1, 1, 16)
-    asm.fsub_2d(0, 0, 1)
-    asm.str_q_post(0, 2, 16)
-    asm.sub_imm(3, 3, 1)
-    asm.b("_fw_err_loop")
+    asm.lsr_imm(3, 21, 2)  # R_pad / 4
+    asm.cbz(3, "_fw_err_tail")
+    asm.label("_fw_err_v4")
+    asm.ldp_q_post(0, 1, 0, 32)
+    asm.ldp_q_post(2, 3, 1, 32)
+    asm.fsub_2d(0, 0, 2)
+    asm.fsub_2d(1, 1, 3)
+    asm.stp_q_post(0, 1, 2, 32)
+    asm.subs_imm(3, 3, 1)
+    asm.b_cond("ne", "_fw_err_v4")
+    asm.label("_fw_err_tail")
+    asm.tbz(21, 1, "_fw_err_done")
+    asm.ldr_q(0, 0, 0)
+    asm.ldr_q(2, 1, 0)
+    asm.fsub_2d(0, 0, 2)
+    asm.str_q(0, 2, 0)
     asm.label("_fw_err_done")
 
     # 2. Quad-column 8-accumulator NEON gradient scan over j = 0..C-1
-    # d13 = min_g, x9 = best_i, d14 = dot_gx, d15 = sum_x2
-    asm.ldr_d_lit(14, "c_zero")  # dot_gx = 0.0
-    asm.fmov_d(15, 14)  # sum_x2 = 0.0
+    # d13 = min_g (+inf init -> branchless j==0!), x9 = best_i,
+    # v26/v27 = vector dot_gx, v28/v29 = vector sum_x2, v30 = [eta, eta]
+    asm.ldr_d_lit(13, "c_pos_inf")
+    asm.movi_2d_zero(26)
+    asm.movi_2d_zero(27)
+    asm.movi_2d_zero(28)
+    asm.movi_2d_zero(29)
+    asm.dup_2d_elem0(30, 9)  # v30.2d = [eta, eta]
     asm.movz(9, 0)  # best_i = 0
     asm.movz(10, 0)  # j = 0
     asm.mov(11, 26)  # col_ptr = A
     asm.ldr(12, 19, CTX_ERR_PTR)  # err_base
     asm.lsl_imm(13, 27, 2)  # 4 * col_stride
+    asm.lsr_imm(8, 22, 2)  # n_quad = C / 4
+    asm.cbz(8, "_fw_grad_quad_done")
 
-    # 4-column tile loop while (j + 3 < C)
+    # 4-column tile loop (bottom-tested)
     asm.label("_fw_grad_quad")
-    asm.add_imm(14, 10, 3)
-    asm.cmp(14, 22)
-    asm.b_cond("hs", "_fw_grad_single_check")
-
     asm.mov(0, 12)  # err_p
     asm.mov(1, 11)  # col0_p
     asm.add(2, 11, 27)  # col1_p
     asm.add(4, 2, 27)  # col2_p
     asm.add(5, 4, 27)  # col3_p
-    asm.eor_v16b(0, 0, 0)  # acc0a
-    asm.eor_v16b(1, 1, 1)  # acc0b
-    asm.eor_v16b(2, 2, 2)  # acc1a
-    asm.eor_v16b(3, 3, 3)  # acc1b
-    asm.eor_v16b(4, 4, 4)  # acc2a
-    asm.eor_v16b(5, 5, 5)  # acc2b
-    asm.eor_v16b(6, 6, 6)  # acc3a
-    asm.eor_v16b(7, 7, 7)  # acc3b
+    asm.movi_2d_zero(0)  # acc0a
+    asm.movi_2d_zero(1)  # acc0b
+    asm.movi_2d_zero(2)  # acc1a
+    asm.movi_2d_zero(3)  # acc1b
+    asm.movi_2d_zero(4)  # acc2a
+    asm.movi_2d_zero(5)  # acc2b
+    asm.movi_2d_zero(6)  # acc3a
+    asm.movi_2d_zero(7)  # acc3b
 
     asm.lsr_imm(3, 21, 2)  # R_pad / 4
     asm.cbz(3, "_fw_gq_v4_done")
@@ -438,70 +445,64 @@ def emit_fw_solve(asm: Arm64Asm) -> None:
     asm.fmla_2d(6, 16, 24)
 
     asm.label("_fw_gq_red")
+    # Vector pairwise reduction + NEON dot_gx / sum_x2 accumulation (no 4-deep serial chain!)
     asm.fadd_2d(0, 0, 1)
-    asm.faddp_d(0, 0)  # d0 = dot0
     asm.fadd_2d(2, 2, 3)
-    asm.faddp_d(2, 2)  # d2 = dot1
     asm.fadd_2d(4, 4, 5)
-    asm.faddp_d(4, 4)  # d4 = dot2
     asm.fadd_2d(6, 6, 7)
-    asm.faddp_d(6, 6)  # d6 = dot3
+    asm.faddp_2d(0, 0, 2)  # v0 = [dot0, dot1]
+    asm.faddp_2d(4, 4, 6)  # v4 = [dot2, dot3]
 
-    # Load x[j..j+3] via two LDP D pairs!
     asm.add(6, 24, 10, shift_lsl=3)
-    asm.ldp_d(16, 17, 6, 0)  # d16 = x[j], d17 = x[j+1]
-    asm.ldp_d(18, 19, 6, 16)  # d18 = x[j+2], d19 = x[j+3]
-    asm.fmadd_d(0, 9, 16, 0)  # g0
-    asm.fmadd_d(2, 9, 17, 2)  # g1
-    asm.fmadd_d(4, 9, 18, 4)  # g2
-    asm.fmadd_d(6, 9, 19, 6)  # g3
-    asm.fmadd_d(14, 0, 16, 14)
-    asm.fmadd_d(14, 2, 17, 14)
-    asm.fmadd_d(14, 4, 18, 14)
-    asm.fmadd_d(14, 6, 19, 14)
-    asm.fmadd_d(15, 16, 16, 15)
-    asm.fmadd_d(15, 17, 17, 15)
-    asm.fmadd_d(15, 18, 18, 15)
-    asm.fmadd_d(15, 19, 19, 15)
+    asm.ldp_q(16, 17, 6, 0)  # v16 = [x[j], x[j+1]], v17 = [x[j+2], x[j+3]]
+    asm.fmla_2d(0, 16, 30)  # v0 = [g0, g1]
+    asm.fmla_2d(4, 17, 30)  # v4 = [g2, g3]
+    asm.fmla_2d(26, 0, 16)  # acc_gx_0 += [g0*x0, g1*x1]
+    asm.fmla_2d(27, 4, 17)  # acc_gx_1 += [g2*x2, g3*x3]
+    asm.fmla_2d(28, 16, 16)  # acc_x2_0 += [x0^2, x1^2]
+    asm.fmla_2d(29, 17, 17)  # acc_x2_1 += [x2^2, x3^2]
 
-    # Branchless min update for j, j+1, j+2, j+3
-    asm.cbnz(10, "_fw_gq_cmp0")
-    asm.fmov_d(13, 0)
-    asm.movz(9, 0)
-    asm.b("_fw_gq_cmp1")
-    asm.label("_fw_gq_cmp0")
+    # Branchless 2-deep tournament min reduction (preserves lowest index on exact ties)
+    asm.dup_d_elem1(2, 0)  # d2 = g1
+    asm.dup_d_elem1(6, 4)  # d6 = g3
+    asm.add_imm(14, 10, 1)  # j + 1
+    asm.fcmp_d(2, 0)
+    asm.fcsel_d(0, 2, 0, "lt")  # d0 = min(g0, g1)
+    asm.csel(14, 14, 10, "lt")  # x14 = argmin(g0, g1)
+
+    asm.add_imm(6, 10, 2)  # j + 2
+    asm.add_imm(15, 10, 3)  # j + 3
+    asm.fcmp_d(6, 4)
+    asm.fcsel_d(4, 6, 4, "lt")  # d4 = min(g2, g3)
+    asm.csel(15, 15, 6, "lt")  # x15 = argmin(g2, g3)
+
+    asm.fcmp_d(4, 0)
+    asm.fcsel_d(0, 4, 0, "lt")  # d0 = tile min
+    asm.csel(14, 15, 14, "lt")  # x14 = tile argmin
+
     asm.fcmp_d(0, 13)
-    asm.fcsel_d(13, 0, 13, "lt")
-    asm.csel(9, 10, 9, "lt")
-
-    asm.label("_fw_gq_cmp1")
-    asm.add_imm(15, 10, 1)
-    asm.fcmp_d(2, 13)
-    asm.fcsel_d(13, 2, 13, "lt")
-    asm.csel(9, 15, 9, "lt")
-
-    asm.add_imm(15, 10, 2)
-    asm.fcmp_d(4, 13)
-    asm.fcsel_d(13, 4, 13, "lt")
-    asm.csel(9, 15, 9, "lt")
-
-    asm.add_imm(15, 10, 3)
-    asm.fcmp_d(6, 13)
-    asm.fcsel_d(13, 6, 13, "lt")
-    asm.csel(9, 15, 9, "lt")
+    asm.fcsel_d(13, 0, 13, "lt")  # global min_g
+    asm.csel(9, 14, 9, "lt")  # global best_i
 
     asm.add_imm(10, 10, 4)
     asm.add(11, 11, 13)  # col_ptr += 4 * col_stride
-    asm.b("_fw_grad_quad")
+    asm.subs_imm(8, 8, 1)
+    asm.b_cond("ne", "_fw_grad_quad")
 
-    # Remaining 0..3 columns: single-column loop
-    asm.label("_fw_grad_single_check")
-    asm.cmp(10, 22)
-    asm.b_cond("hs", "_fw_grad_done")
+    asm.label("_fw_grad_quad_done")
+    asm.fadd_2d(26, 26, 27)
+    asm.faddp_d(14, 26)  # d14 = dot_gx
+    asm.fadd_2d(28, 28, 29)
+    asm.faddp_d(15, 28)  # d15 = sum_x2
+
+    # Remaining 0..3 columns: single-column loop (bottom-tested, branchless min)
+    asm.sub(8, 22, 10)  # rem = C - j
+    asm.cbz(8, "_fw_grad_done")
+    asm.label("_fw_grad_single")
     asm.mov(0, 12)  # err_p
     asm.mov(1, 11)  # col_p
-    asm.eor_v16b(0, 0, 0)
-    asm.eor_v16b(1, 1, 1)
+    asm.movi_2d_zero(0)
+    asm.movi_2d_zero(1)
     asm.lsr_imm(3, 21, 2)
     asm.cbz(3, "_fw_gt_v4_done")
     asm.label("_fw_gt_v4")
@@ -523,41 +524,46 @@ def emit_fw_solve(asm: Arm64Asm) -> None:
     asm.fmadd_d(0, 9, 4, 0)
     asm.fmadd_d(14, 0, 4, 14)
     asm.fmadd_d(15, 4, 4, 15)
-    asm.cbnz(10, "_fw_gt_cmp")
-    asm.fmov_d(13, 0)
-    asm.movz(9, 0)
-    asm.b("_fw_gt_next")
-    asm.label("_fw_gt_cmp")
     asm.fcmp_d(0, 13)
     asm.fcsel_d(13, 0, 13, "lt")
     asm.csel(9, 10, 9, "lt")
-    asm.label("_fw_gt_next")
     asm.add_imm(10, 10, 1)
     asm.add(11, 11, 27)
-    asm.b("_fw_grad_single_check")
+    asm.subs_imm(8, 8, 1)
+    asm.b_cond("ne", "_fw_grad_single")
 
     asm.label("_fw_grad_done")
-    # 3. Line search: sum_derr2 = sum((A[:, best_i] - Ax)^2) via NEON
+    # 3. Line search: sum_derr2 = sum((A[:, best_i] - Ax)^2) (4-wide 2-acc NEON, bottom-tested)
     asm.mul(10, 9, 27)
     asm.add(10, 26, 10)  # x10 = best_col_ptr
     asm.mov(0, 10)
     asm.ldr(1, 19, CTX_AX_PTR)
-    asm.eor_v16b(0, 0, 0)
-    asm.lsr_imm(3, 21, 1)  # R_pad / 2
-    asm.label("_fw_derr_loop")
-    asm.cbz(3, "_fw_derr_done")
-    asm.ldr_q_post(2, 0, 16)
-    asm.ldr_q_post(3, 1, 16)
-    asm.fsub_2d(2, 2, 3)
+    asm.movi_2d_zero(0)
+    asm.movi_2d_zero(1)
+    asm.lsr_imm(3, 21, 2)  # R_pad / 4
+    asm.cbz(3, "_fw_derr_tail")
+    asm.label("_fw_derr_v4")
+    asm.ldp_q_post(2, 3, 0, 32)
+    asm.ldp_q_post(4, 5, 1, 32)
+    asm.fsub_2d(2, 2, 4)
+    asm.fsub_2d(3, 3, 5)
     asm.fmla_2d(0, 2, 2)
-    asm.sub_imm(3, 3, 1)
-    asm.b("_fw_derr_loop")
+    asm.fmla_2d(1, 3, 3)
+    asm.subs_imm(3, 3, 1)
+    asm.b_cond("ne", "_fw_derr_v4")
+    asm.label("_fw_derr_tail")
+    asm.tbz(21, 1, "_fw_derr_done")
+    asm.ldr_q(2, 0, 0)
+    asm.ldr_q(4, 1, 0)
+    asm.fsub_2d(2, 2, 4)
+    asm.fmla_2d(0, 2, 2)
     asm.label("_fw_derr_done")
+    asm.fadd_2d(0, 0, 1)
     asm.faddp_d(0, 0)  # d0 = sum_derr2
 
     # sum_dx2 = sum_x2 + 1.0 - 2.0 * x[best_i]
     asm.ldr_d_reg_lsl3(1, 24, 9)  # d1 = x[best_i]
-    asm.ldr_d_lit(2, "c_one")
+    asm.fmov_d_imm1(2)  # d2 = 1.0
     asm.fadd_d(3, 15, 2)  # sum_x2 + 1.0
     asm.fadd_d(4, 1, 1)  # 2.0 * x[best_i]
     asm.fsub_d(3, 3, 4)  # d3 = sum_dx2
@@ -569,24 +575,29 @@ def emit_fw_solve(asm: Arm64Asm) -> None:
     # step = clamp((dot_gx - min_g) / denom, 0.0, 1.0)
     asm.fsub_d(5, 14, 13)
     asm.fdiv_d(5, 5, 4)  # d5 = step
-    asm.ldr_d_lit(6, "c_zero")
+    asm.movi_2d_zero(6)  # d6 = 0.0
     asm.fcmp_d(5, 6)
     asm.fcsel_d(5, 6, 5, "lt")  # max(0.0, step)
     asm.fcmp_d(5, 2)  # d2 = 1.0
     asm.fcsel_d(5, 2, 5, "gt")  # min(1.0, step)
 
-    # Update x: x *= (1 - step); x[best_i] += step
+    # Update x: x *= (1 - step); x[best_i] += step (4-wide NEON, bottom-tested)
     asm.fsub_d(6, 2, 5)  # d6 = 1.0 - step
-    asm.dup_2d_elem0(6, 6)  # v6.2d = [1-step, 1-step]
     asm.mov(0, 24)
-    asm.lsr_imm(3, 23, 1)  # C_pad / 2
-    asm.label("_fw_xupd_loop")
-    asm.cbz(3, "_fw_xupd_done")
+    asm.lsr_imm(3, 23, 2)  # C_pad / 4
+    asm.cbz(3, "_fw_xupd_tail")
+    asm.label("_fw_xupd_v4")
+    asm.ldp_q(0, 1, 0, 0)
+    asm.fmul_2d_elem0(0, 0, 6)
+    asm.fmul_2d_elem0(1, 1, 6)
+    asm.stp_q_post(0, 1, 0, 32)
+    asm.subs_imm(3, 3, 1)
+    asm.b_cond("ne", "_fw_xupd_v4")
+    asm.label("_fw_xupd_tail")
+    asm.tbz(23, 1, "_fw_xupd_done")
     asm.ldr_q(0, 0, 0)
-    asm.fmul_2d(0, 0, 6)
-    asm.str_q_post(0, 0, 16)
-    asm.sub_imm(3, 3, 1)
-    asm.b("_fw_xupd_loop")
+    asm.fmul_2d_elem0(0, 0, 6)
+    asm.str_q(0, 0, 0)
     asm.label("_fw_xupd_done")
     asm.ldr_d_reg_lsl3(0, 24, 9)
     asm.fadd_d(0, 0, 5)
@@ -598,26 +609,41 @@ def emit_fw_solve(asm: Arm64Asm) -> None:
     asm.cmp_imm(12, 63)
     asm.b_cond("eq", "_fw_refresh_Ax")
 
-    # Incremental Ax + fused sum_err2 (NEON 2D): Ax += step*(best_col - Ax); sum_err2 += (Ax - b)^2
-    asm.dup_2d_elem0(5, 5)  # v5.2d = [step, step]
+    # Incremental Ax + fused sum_err2 (4-wide 2-acc NEON, bottom-tested)
     asm.mov(0, 10)  # best_col
     asm.ldr(1, 19, CTX_AX_PTR)
     asm.ldr(2, 19, CTX_B_PTR)
-    asm.eor_v16b(0, 0, 0)  # sum_err2_v = 0
-    asm.lsr_imm(3, 21, 1)
-    asm.label("_fw_inc_ax_loop")
-    asm.cbz(3, "_fw_inc_ax_done")
-    asm.ldr_q_post(2, 0, 16)  # best_col
-    asm.ldr_q(3, 1, 0)  # Ax
-    asm.ldr_q_post(4, 2, 16)  # b
-    asm.fsub_2d(2, 2, 3)  # d_err = best_col - Ax
-    asm.fmla_2d(3, 2, 5)  # Ax_new = Ax + step * d_err
-    asm.str_q_post(3, 1, 16)
-    asm.fsub_2d(3, 3, 4)  # err_new = Ax_new - b
-    asm.fmla_2d(0, 3, 3)  # sum_err2 += err_new^2
-    asm.sub_imm(3, 3, 1)
-    asm.b("_fw_inc_ax_loop")
+    asm.movi_2d_zero(0)  # sum_err2_a = 0
+    asm.movi_2d_zero(1)  # sum_err2_b = 0
+    asm.lsr_imm(3, 21, 2)  # R_pad / 4
+    asm.cbz(3, "_fw_inc_ax_tail")
+    asm.label("_fw_inc_ax_v4")
+    asm.ldp_q_post(2, 3, 0, 32)  # best_col
+    asm.ldp_q(4, 6, 1, 0)  # Ax (preserve d5 = step)
+    asm.ldp_q_post(16, 17, 2, 32)  # b
+    asm.fsub_2d(2, 2, 4)  # d_err0 = best_col0 - Ax0
+    asm.fsub_2d(3, 3, 6)  # d_err1 = best_col1 - Ax1
+    asm.fmla_2d_elem0(4, 2, 5)  # Ax_new0
+    asm.fmla_2d_elem0(6, 3, 5)  # Ax_new1
+    asm.stp_q_post(4, 6, 1, 32)
+    asm.fsub_2d(4, 4, 16)  # err_new0
+    asm.fsub_2d(6, 6, 17)  # err_new1
+    asm.fmla_2d(0, 4, 4)
+    asm.fmla_2d(1, 6, 6)
+    asm.subs_imm(3, 3, 1)
+    asm.b_cond("ne", "_fw_inc_ax_v4")
+    asm.label("_fw_inc_ax_tail")
+    asm.tbz(21, 1, "_fw_inc_ax_done")
+    asm.ldr_q(2, 0, 0)
+    asm.ldr_q(4, 1, 0)
+    asm.ldr_q(16, 2, 0)
+    asm.fsub_2d(2, 2, 4)
+    asm.fmla_2d_elem0(4, 2, 5)
+    asm.str_q(4, 1, 0)
+    asm.fsub_2d(4, 4, 16)
+    asm.fmla_2d(0, 4, 4)
     asm.label("_fw_inc_ax_done")
+    asm.fadd_2d(0, 0, 1)
     asm.faddp_d(0, 0)  # d0 = sum_err2
     asm.b("_fw_compute_sumx2")
 
@@ -628,34 +654,51 @@ def emit_fw_solve(asm: Arm64Asm) -> None:
     asm.mov(3, 21)
     asm.mov(4, 22)
     asm.bl("_compute_Ax")
-    # Compute sum_err2 = sum((Ax - b)^2) via NEON
+    # Compute sum_err2 = sum((Ax - b)^2) (4-wide 2-acc NEON, bottom-tested)
     asm.ldr(1, 19, CTX_AX_PTR)
     asm.ldr(2, 19, CTX_B_PTR)
-    asm.eor_v16b(0, 0, 0)
-    asm.lsr_imm(3, 21, 1)
-    asm.label("_fw_ref_err_loop")
-    asm.cbz(3, "_fw_ref_err_done")
-    asm.ldr_q_post(3, 1, 16)
-    asm.ldr_q_post(4, 2, 16)
-    asm.fsub_2d(3, 3, 4)
-    asm.fmla_2d(0, 3, 3)
-    asm.sub_imm(3, 3, 1)
-    asm.b("_fw_ref_err_loop")
+    asm.movi_2d_zero(0)
+    asm.movi_2d_zero(1)
+    asm.lsr_imm(3, 21, 2)
+    asm.cbz(3, "_fw_ref_err_tail")
+    asm.label("_fw_ref_err_v4")
+    asm.ldp_q_post(2, 3, 1, 32)
+    asm.ldp_q_post(4, 5, 2, 32)
+    asm.fsub_2d(2, 2, 4)
+    asm.fsub_2d(3, 3, 5)
+    asm.fmla_2d(0, 2, 2)
+    asm.fmla_2d(1, 3, 3)
+    asm.subs_imm(3, 3, 1)
+    asm.b_cond("ne", "_fw_ref_err_v4")
+    asm.label("_fw_ref_err_tail")
+    asm.tbz(21, 1, "_fw_ref_err_done")
+    asm.ldr_q(2, 1, 0)
+    asm.ldr_q(4, 2, 0)
+    asm.fsub_2d(2, 2, 4)
+    asm.fmla_2d(0, 2, 2)
     asm.label("_fw_ref_err_done")
+    asm.fadd_2d(0, 0, 1)
     asm.faddp_d(0, 0)  # d0 = sum_err2
 
-    # Compute sum_x2_new via NEON over C_pad -> d1
+    # Compute sum_x2_new via 4-wide 2-acc NEON over C_pad -> d1 (preserves d0 = sum_err2)
     asm.label("_fw_compute_sumx2")
     asm.mov(1, 24)
-    asm.eor_v16b(1, 1, 1)
-    asm.lsr_imm(3, 23, 1)
-    asm.label("_fw_sx2_loop")
-    asm.cbz(3, "_fw_sx2_done")
-    asm.ldr_q_post(2, 1, 16)
+    asm.movi_2d_zero(1)
+    asm.movi_2d_zero(6)
+    asm.lsr_imm(3, 23, 2)
+    asm.cbz(3, "_fw_sx2_tail")
+    asm.label("_fw_sx2_v4")
+    asm.ldp_q_post(2, 3, 1, 32)
     asm.fmla_2d(1, 2, 2)
-    asm.sub_imm(3, 3, 1)
-    asm.b("_fw_sx2_loop")
+    asm.fmla_2d(6, 3, 3)
+    asm.subs_imm(3, 3, 1)
+    asm.b_cond("ne", "_fw_sx2_v4")
+    asm.label("_fw_sx2_tail")
+    asm.tbz(23, 1, "_fw_sx2_done")
+    asm.ldr_q(2, 1, 0)
+    asm.fmla_2d(1, 2, 2)
     asm.label("_fw_sx2_done")
+    asm.fadd_2d(1, 1, 6)
     asm.faddp_d(1, 1)  # d1 = sum_x2_new
     asm.b("_fw_eval_obj")
 
@@ -663,17 +706,27 @@ def emit_fw_solve(asm: Arm64Asm) -> None:
     asm.label("_fw_denom_zero")
     asm.ldr(1, 19, CTX_AX_PTR)
     asm.ldr(2, 19, CTX_B_PTR)
-    asm.eor_v16b(0, 0, 0)
-    asm.lsr_imm(3, 21, 1)
-    asm.label("_fw_dz_loop")
-    asm.cbz(3, "_fw_dz_done")
-    asm.ldr_q_post(3, 1, 16)
-    asm.ldr_q_post(4, 2, 16)
-    asm.fsub_2d(3, 3, 4)
-    asm.fmla_2d(0, 3, 3)
-    asm.sub_imm(3, 3, 1)
-    asm.b("_fw_dz_loop")
+    asm.movi_2d_zero(0)
+    asm.movi_2d_zero(1)
+    asm.lsr_imm(3, 21, 2)
+    asm.cbz(3, "_fw_dz_tail")
+    asm.label("_fw_dz_v4")
+    asm.ldp_q_post(2, 3, 1, 32)
+    asm.ldp_q_post(4, 5, 2, 32)
+    asm.fsub_2d(2, 2, 4)
+    asm.fsub_2d(3, 3, 5)
+    asm.fmla_2d(0, 2, 2)
+    asm.fmla_2d(1, 3, 3)
+    asm.subs_imm(3, 3, 1)
+    asm.b_cond("ne", "_fw_dz_v4")
+    asm.label("_fw_dz_tail")
+    asm.tbz(21, 1, "_fw_dz_done")
+    asm.ldr_q(2, 1, 0)
+    asm.ldr_q(4, 2, 0)
+    asm.fsub_2d(2, 2, 4)
+    asm.fmla_2d(0, 2, 2)
     asm.label("_fw_dz_done")
+    asm.fadd_2d(0, 0, 1)
     asm.faddp_d(0, 0)
     asm.fmov_d(1, 15)
 
@@ -688,7 +741,8 @@ def emit_fw_solve(asm: Arm64Asm) -> None:
     asm.label("_fw_store_prev")
     asm.fmov_d(11, 2)
     asm.add_imm(28, 28, 1)
-    asm.b("_fw_iter_loop")
+    asm.cmp(28, 25)
+    asm.b_cond("lo", "_fw_iter_loop")
 
     asm.label("_fw_done")
     asm.ldp_d(8, 9, SP, 0)
@@ -1960,6 +2014,7 @@ def build_synthdid_binary(out_path: pathlib.Path = OUT_BIN) -> dict:
     asm.add_f64_const("c_1e_6", 1e-6)
     asm.add_f64_const("c_1e_5", 1e-5)
     asm.add_f64_const("c_1e9", 1e9)
+    asm.add_f64_const("c_pos_inf", float("inf"))
 
     # Entry point MUST be first instruction (LC_MAIN entryoff == code_file_off)
     emit_main(asm)

@@ -617,6 +617,10 @@ class Arm64Asm:
     def fmov_d(self, dd: int, dn: int) -> None:
         self.emit(0x1E604000 | (_check_reg(dn) << 5) | _check_reg(dd))
 
+    def fmov_d_imm1(self, dd: int) -> None:
+        """FMOV Dd, #1.0 (FP64 immediate 1.0)."""
+        self.emit(0x1E6E1000 | _check_reg(dd))
+
     def scvtf_d_x(self, dd: int, xn: int) -> None:
         """SCVTF Dd, Xn (signed 64-bit int -> FP64)."""
         self.emit(0x9E620000 | (_check_reg(xn) << 5) | _check_reg(dd))
@@ -757,6 +761,10 @@ class Arm64Asm:
         defgh = imm8 & 0x1F
         self.emit(0x4F00E400 | (abc << 16) | (defgh << 5) | _check_reg(vd))
 
+    def movi_2d_zero(self, vd: int) -> None:
+        """MOVI Vd.2D, #0 (Apple Silicon zero-cycle zero-idiom breaking false dependencies)."""
+        self.emit(0x6F00E400 | _check_reg(vd))
+
     def dup_v8h_gp(self, vd: int, rn: int) -> None:
         """DUP Vd.8H, Wn (broadcast 16-bit GP value across 8 int16 lanes)."""
         self.emit(0x4E020C00 | (_check_reg(rn) << 5) | _check_reg(vd))
@@ -830,6 +838,18 @@ class Arm64Asm:
         """FMLA Vd.2D, Vn.2D, Vm.2D (2-wide FP64 SIMD fused multiply-accumulate)."""
         self.emit(0x4E60CC00 | (_check_reg(vm) << 16) | (_check_reg(vn) << 5) | _check_reg(vd))
 
+    def fmla_2d_elem0(self, vd: int, vn: int, vm: int) -> None:
+        """FMLA Vd.2D, Vn.2D, Vm.D[0] (2-wide FP64 SIMD fused multiply-accumulate by lane 0; vm in 0..15)."""
+        if not (0 <= vm <= 15):
+            raise ValueError(f"Indexed FP64 element register vm must be in 0..15, got {vm}")
+        self.emit(0x4FC01000 | (vm << 16) | (_check_reg(vn) << 5) | _check_reg(vd))
+
+    def fmul_2d_elem0(self, vd: int, vn: int, vm: int) -> None:
+        """FMUL Vd.2D, Vn.2D, Vm.D[0] (2-wide FP64 SIMD multiply by lane 0; vm in 0..15)."""
+        if not (0 <= vm <= 15):
+            raise ValueError(f"Indexed FP64 element register vm must be in 0..15, got {vm}")
+        self.emit(0x4FC09000 | (vm << 16) | (_check_reg(vn) << 5) | _check_reg(vd))
+
     def fsqrt_2d(self, vd: int, vn: int) -> None:
         """FSQRT Vd.2D, Vn.2D"""
         self.emit(0x6EE1F800 | (_check_reg(vn) << 5) | _check_reg(vd))
@@ -837,6 +857,14 @@ class Arm64Asm:
     def faddp_d(self, dd: int, vn: int) -> None:
         """FADDP Dd, Vn.2D (horizontal sum of 2 FP64 SIMD lanes -> scalar Dd)."""
         self.emit(0x7E70D800 | (_check_reg(vn) << 5) | _check_reg(dd))
+
+    def faddp_2d(self, vd: int, vn: int, vm: int) -> None:
+        """FADDP Vd.2D, Vn.2D, Vm.2D (vector pairwise FP64 add: [sum(Vn), sum(Vm)])."""
+        self.emit(0x6E60D400 | (_check_reg(vm) << 16) | (_check_reg(vn) << 5) | _check_reg(vd))
+
+    def dup_d_elem1(self, dd: int, vn: int) -> None:
+        """MOV Dd, Vn.D[1] (DUP scalar Dd, Vn.D[1]: extract lane 1 of Vn.2D to scalar Dd)."""
+        self.emit(0x5E180400 | (_check_reg(vn) << 5) | _check_reg(dd))
 
     def ins_d_from_d0(self, vd: int, lane: int, vn: int) -> None:
         """INS Vd.D[lane], Vn.D[0]"""
